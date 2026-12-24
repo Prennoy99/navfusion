@@ -66,9 +66,9 @@ def outage_errors(res, gt, s: int, ke: int) -> tuple[float, float, float]:
 def summarise(seq, gt, seeds: int) -> None:
     print(f"GPS outages on {seq.name}, {seeds} seeds. Errors in m, mean over outages.\n"
           f"'at return' = just before the first fix after the outage is applied.")
-    print(f"  {'':<27}{'at return':^24}   {'RMS in outage':^24}   {'NEES (ideal 2)':^14}")
-    print(f"  {'pattern':<8}{'outages':>8}{'mean len':>9}  "
-          + f"{'DR':>8}{'EKF':>8}{'aided':>8}   " * 2 + f"{'EKF':>7}{'aided':>7}")
+    print(f"  {'':<26}{'at return':^21}  {'RMS in outage':^21}  {'NEES (ideal 2)':^14}")
+    print(f"  {'pattern':<8}{'outages':>8}{'mean len':>9} "
+          + f"{'DR':>7}{'EKF':>7}{'aided':>7}  " * 2 + f"{'EKF':>7}{'aided':>7}")
     for pattern in PATTERNS:
         rows, lengths = [], []
         for seed in range(seeds):
@@ -81,8 +81,8 @@ def summarise(seq, gt, seeds: int) -> None:
                 rows.append([e_dr[-1], end, end_a,
                              np.sqrt(np.mean(e_dr**2)), rms, rms_a, nees, nees_a])
         m = np.mean(rows, axis=0)
-        print(f"  {pattern:<8}{len(rows):>8}{np.mean(lengths):>8.1f}s  "
-              f"{m[0]:>8.2f}{m[1]:>8.2f}{m[2]:>8.2f}   {m[3]:>8.2f}{m[4]:>8.2f}{m[5]:>8.2f}   "
+        print(f"  {pattern:<8}{len(rows):>8}{np.mean(lengths):>8.1f}s "
+              f"{m[0]:>7.2f}{m[1]:>7.2f}{m[2]:>7.2f}  {m[3]:>7.2f}{m[4]:>7.2f}{m[5]:>7.2f}  "
               f"{m[6]:>7.2f}{m[7]:>7.2f}")
 
 

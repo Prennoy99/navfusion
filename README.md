@@ -39,11 +39,12 @@ All three acts are built. The final evaluation on the test drives is next.
 - [x] EKF with bias estimation and non-holonomic constraint
 - [x] GPS outage simulation (short gaps, 10–15 s and 30 s)
 - [x] Aided EKF: GPS velocity and wheel speed with online scale calibration
-- [ ] Write-up of an experiment with a learned (LSTM) velocity measurement
+- [x] Experiment with a learned (LSTM) velocity measurement
 - [ ] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
 - [ ] Trajectory animation, Streamlit dashboard, CI, Docker
 
-All numbers on this page come from the validation drive, which was also used to tune the filters. The two
+Unless stated otherwise, the numbers on this page come from the validation drive, which was also used
+to tune the filters. The two
 test drives stay untouched until the final evaluation.
 
 ## Contents
@@ -54,6 +55,7 @@ test drives stay untouched until the final evaluation.
 - [Act 2: the EKF with GPS](#act-2-the-ekf-with-gps)
 - [When the GPS drops out](#when-the-gps-drops-out)
 - [Act 3: the aided EKF](#act-3-the-aided-ekf)
+- [Does learning help?](#does-learning-help)
 - [Method](#method)
 - [Tests](#tests)
 - [Data](#data)
@@ -113,17 +115,17 @@ bash data/download_data.sh      # OXTS GPS/IMU only (~40 MB)
 Then run all three methods through the simulated GPS outages:
 
 ```bash
-python -m navfusion.visualization.plot_outages            # --pattern A or C plots the others
+python -m navfusion.visualization.plot_outages   # or --pattern A / C
 ```
 
 ```text
 GPS outages on 2011_09_30_drive_0018, 5 seeds. Errors in m, mean over outages.
 'at return' = just before the first fix after the outage is applied.
-                                    at return                RMS in outage         NEES (ideal 2)
-  pattern  outages mean len        DR     EKF   aided         DR     EKF   aided       EKF  aided
-  A             62     1.9s      1.81    1.76    0.74       1.65    1.64    0.72      1.50   2.56
-  B             29    12.1s      9.57    3.61    1.38       4.83    2.63    1.01      1.01   2.23
-  C             20    30.0s     43.92    5.11    2.59      20.72    3.57    1.55      0.74   1.51
+                                  at return            RMS in outage      NEES (ideal 2)
+  pattern  outages mean len      DR    EKF  aided       DR    EKF  aided      EKF  aided
+  A             62     1.9s    1.81   1.76   0.74     1.65   1.64   0.72     1.50   2.56
+  B             29    12.1s    9.57   3.61   1.38     4.83   2.63   1.01     1.01   2.23
+  C             20    30.0s   43.92   5.11   2.59    20.72   3.57   1.55     0.74   1.51
   plot saved to assets/outages_B_2011_09_30_drive_0018.png
 ```
 
@@ -214,6 +216,45 @@ falls from 3.9 m to 1.9 m in 10–15 s outages and from 7.0 m to 4.0 m in 30 s o
 the aided filter is overconfident on the longer drives, with an average NEES of 5–8. Outages next to
 a jump in the ground truth itself are left out of these numbers (see [Data](#data)).
 
+## Does learning help?
+
+Before adding more sensors, I tried to get the missing speed from a neural network. A small LSTM reads the
+last 2 s of IMU data plus the filter's own speed, and predicts the car's velocity *with an uncertainty*.
+During an outage that prediction enters the EKF as a measurement. It was trained on five other drives.
+
+**It made the filter worse.** Every variant below starts each outage from the same EKF state:
+
+| Validation drive, 5 seeds | Error when GPS returns, 10–15 s | 30 s | Position NEES (ideal 2), 10–15 s / 30 s |
+|---|---|---|---|
+| **EKF without the network** | **3.61 m** | **5.11 m** | 1.0 / 0.7 |
+| LSTM, IMU + filter speed | 6.35 m | 17.70 m | 7.4 / 39.0 |
+| LSTM, IMU only | 6.28 m | 6.88 m | 4.7 / 3.8 |
+| LSTM, IMU + filter speed, trusted 9× less | 4.38 m | 9.89 m | 1.7 / 2.7 |
+
+On isolated validation windows the network had looked fine, with a forward-speed error of 0.43 m/s against
+0.45 m/s for its speed input, and a calibrated uncertainty. Inside the filter two things break:
+
+- **It repeats what it is told.** Two seconds of MEMS data say little about absolute speed, so the network
+  mostly passes its speed input through. Its error is 0.92–0.95 correlated with the filter's own error. A
+  Kalman update assumes independent errors, so the filter takes its own mistake as confirmation and grows
+  more certain of it.
+- **Without that input it is too inaccurate.** The IMU-only network is off by 1.2–1.3 m/s, while the EKF's
+  own forward-speed error in these outages is about 0.2 m/s. Its errors also persist from one update to
+  the next (correlation 0.7–0.8), so they don't average out.
+
+Trusting the network less only moves the result back towards the EKF without it. What helps is new
+information, which is what the wheel-speed sensor in Act 3 provides. This does not show that learned
+velocity cannot work: it is one small network, one training seed and half an hour of driving at 10 Hz, and it was trained to
+expect a larger filter speed error (about 0.35 m/s when GPS is lost) than this drive shows.
+[OdoNet](https://arxiv.org/abs/2109.03091) reports large gains from a learned speed, and also that
+uncorrected IMU biases can ruin it.
+
+```bash
+pip install -e ".[train]"                            # adds PyTorch
+python -m navfusion.models.evaluate_in_filter        # this table, with the networks in models/
+python -m navfusion.models.train                     # retrain (--variant imu for IMU only)
+```
+
 ## Method
 
 **State.** East/north position and velocity, heading, the three IMU biases that matter in 2D, and the
@@ -274,13 +315,14 @@ NEES of about 22 against an ideal of 2.
 ## Tests
 
 ```bash
-pytest          # 92 tests on synthetic data, so no KITTI download is needed
+pytest          # 105 tests on synthetic data, so no KITTI download is needed
 ruff check .
 ```
 
 They cover the coordinate transforms (against `pymap3d`), the Jacobians (against finite differences),
 covariance health, yaw wrap-around, bias and wheel-scale convergence on a synthetic circle, filter
-consistency over several seeds, and the sensor and outage simulators.
+consistency over several seeds, and the sensor and outage simulators. The 6 tests of the LSTM are
+skipped when PyTorch is not installed.
 
 ## Data
 
@@ -303,6 +345,8 @@ python -m navfusion.data.inspect_drive   # integrity checks for all drives + thi
 ## References
 
 - M. Brossard, A. Barrau, S. Bonnabel, *AI-IMU Dead-Reckoning*, IEEE T-IV 2020.
+- H. Tang et al., *OdoNet: Untethered Speed Aiding for Vehicle Navigation Without Hardware Wheeled
+  Odometer*, [arXiv:2109.03091](https://arxiv.org/abs/2109.03091).
 
 ## License
 
