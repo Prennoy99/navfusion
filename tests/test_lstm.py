@@ -1,5 +1,8 @@
 """LSTM velocity measurement: shapes, loss, save / load, and that training learns something."""
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -56,3 +59,21 @@ def test_training_learns_and_is_reproducible() -> None:
     ]
     assert runs[0]["validation"]["rmse_fwd"] < 1.0  # the speeds spread by 3.3 m/s
     assert runs[0]["history"] == runs[1]["history"]
+
+
+@pytest.mark.parametrize(("suffix", "channels"), [("", 7), ("_imu_only", 6)])
+def test_the_committed_networks_load_and_run(suffix, channels) -> None:
+    folder = Path(__file__).parents[1] / "models"
+    model, stats = load_model(folder / f"lstm_correction{suffix}.pt",
+                              folder / f"norm_stats{suffix}.json")
+    assert len(stats.channels) == channels
+    # Driving straight at 10 m/s: gravity on az, everything else quiet.
+    window = np.zeros((1, 20, 7))
+    window[..., 2], window[..., 6] = 9.81, 10.0
+    mean, std = predict(model, stats, window[..., :channels])
+    assert np.isfinite(mean).all() and (std > 0).all()
+    assert abs(mean[0, 1]) < 0.5  # a car barely moves sideways
+    if channels == 7:
+        assert mean[0, 0] == pytest.approx(10.0, abs=1.0)  # it follows its speed input
+    log = json.loads((folder / f"training_log{suffix}.json").read_text())
+    assert log["best_epoch"] < len(log["history"])

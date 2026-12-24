@@ -1,0 +1,40 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The light install from the README: the LSTM and dashboard tests are skipped.
+          - name: core
+            extras: dev
+          - name: with PyTorch and Streamlit
+            extras: dev,train,dashboard
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install CPU-only PyTorch
+        if: contains(matrix.extras, 'train')
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e ".[${{ matrix.extras }}]"
+      - run: ruff check .
+      # Synthetic data only: KITTI is never downloaded here.
+      - run: pytest

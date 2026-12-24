@@ -1,5 +1,8 @@
 """The results figures are drawn from saved runs and show the numbers of the evaluation."""
 
+import csv
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -45,3 +48,16 @@ def test_figures_and_animation_are_written(results, tmp_path):
             assert min(image.size) > 300
             if name.endswith("gif"):
                 assert image.n_frames > 3
+
+
+def test_the_committed_results_are_consistent():
+    """metrics.csv and the saved trajectories come from the same evaluation."""
+    folder = Path(__file__).parents[1] / "results"
+    with open(folder / "metrics.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2 * 3 * 5 * 3  # drives x patterns x seeds x methods
+    for row in rows:
+        run = plot_results.load_run(folder, row["drive"], row["pattern"], int(row["seed"]))
+        end = [run.error(row["method"])[b - 1] for _, b in run.ranges()]
+        assert len(end) == int(row["n_outages"])
+        assert np.mean(end) == pytest.approx(float(row["outage_end_error"]), abs=2e-3)

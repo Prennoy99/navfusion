@@ -2,6 +2,7 @@
 
 **GPS/IMU vehicle state estimation on KITTI, and what to do when GPS disappears.**
 
+[![tests](https://github.com/Prennoy99/navfusion/actions/workflows/ci.yml/badge.svg)](https://github.com/Prennoy99/navfusion/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/Prennoy99/navfusion?color=blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![NumPy](https://img.shields.io/badge/EKF-pure%20NumPy-013243?logo=numpy&logoColor=white)
@@ -43,7 +44,8 @@ All three acts are built and evaluated on the test drives.
 - [x] Experiment with a learned (LSTM) velocity measurement
 - [x] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
 - [x] Trajectory animation
-- [ ] Streamlit dashboard, CI, Docker
+- [x] Tests on every push (GitHub Actions)
+- [ ] Streamlit dashboard, Docker
 
 The filters were tuned on one validation drive, and the numbers in the three acts below come from that
 drive unless stated otherwise. The two test drives were evaluated only after all settings were fixed.
@@ -372,14 +374,15 @@ NEES of about 22 against an ideal of 2.
 ## Tests
 
 ```bash
-pytest          # 116 tests on synthetic data, so no KITTI download is needed
+pytest          # 119 tests on synthetic data, so no KITTI download is needed
 ruff check .
 ```
 
 They cover the coordinate transforms (against `pymap3d`), the Jacobians (against finite differences),
 covariance health, yaw wrap-around, bias and wheel-scale convergence on a synthetic circle, filter
-consistency over several seeds, the metrics, and the sensor and outage simulators. The 6 tests of the LSTM are
-skipped when PyTorch is not installed.
+consistency over several seeds, the metrics, and the sensor and outage simulators. The 8 tests of the LSTM are
+skipped when PyTorch is not installed. GitHub runs everything on every push, once with the light
+install above and once with all extras.
 
 ## Data
 
