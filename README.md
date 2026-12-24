@@ -6,13 +6,14 @@
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![NumPy](https://img.shields.io/badge/EKF-pure%20NumPy-013243?logo=numpy&logoColor=white)
 
-After 10–15 s without GPS, plain IMU integration is **9.6 m** off on average. An Extended Kalman Filter
-written from scratch in NumPy is **3.6 m** off, and **1.4 m** once it also uses GPS velocity and
-wheel speed, as production cars do (validation drive, 29 simulated outages over 5 noise seeds).
+After 10–15 s without GPS, plain IMU integration is **7.2 m** off on average. An Extended Kalman Filter
+written from scratch in NumPy is **4.7 m** off, and **1.6 m** once it also uses GPS velocity and
+wheel speed, as production cars do. Measured on two test drives that were never used for tuning
+([results](#results-on-the-test-drives)).
 
 ![Two EKF configurations and dead reckoning through simulated GPS outages on a KITTI drive](assets/outages_B_2011_09_30_drive_0018.png)
 
-*Top: the drive, with a zoom on the outage where dead reckoning ends up worst. Bottom: position error
+*Validation drive. Top: the drive, with a zoom on the outage where dead reckoning ends up worst. Bottom: position error
 over time, with GPS outages shaded and the aided filter's own 2σ uncertainty in light green.*
 
 ## Why this project
@@ -31,7 +32,7 @@ tells that story in three acts on real KITTI Raw drives:
 
 ## Status
 
-All three acts are built. The final evaluation on the test drives is next.
+All three acts are built and evaluated on the test drives.
 
 - [x] KITTI OXTS downloader (~40 MB via HTTP range requests instead of ~91 GB)
 - [x] OXTS loader, WGS84 → ENU transform, simulated 1 Hz GPS and MEMS IMU
@@ -40,15 +41,15 @@ All three acts are built. The final evaluation on the test drives is next.
 - [x] GPS outage simulation (short gaps, 10–15 s and 30 s)
 - [x] Aided EKF: GPS velocity and wheel speed with online scale calibration
 - [x] Experiment with a learned (LSTM) velocity measurement
-- [ ] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
+- [x] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
 - [ ] Trajectory animation, Streamlit dashboard, CI, Docker
 
-Unless stated otherwise, the numbers on this page come from the validation drive, which was also used
-to tune the filters. The two
-test drives stay untouched until the final evaluation.
+The filters were tuned on one validation drive, and the numbers in the three acts below come from that
+drive unless stated otherwise. The two test drives were evaluated only after all settings were fixed.
 
 ## Contents
 
+- [Results on the test drives](#results-on-the-test-drives)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
 - [Act 1: dead reckoning](#act-1-dead-reckoning)
@@ -60,6 +61,48 @@ test drives stay untouched until the final evaluation.
 - [Tests](#tests)
 - [Data](#data)
 - [References](#references)
+
+## Results on the test drives
+
+Mean position error at the moment GPS returns, over all outages of both drives (5 noise seeds each):
+
+| Outage | Outages | Dead reckoning | EKF | Aided EKF | Runs won by the aided EKF against the EKF |
+|---|---|---|---|---|---|
+| 1–3 s gaps | 30 | 1.9 m | 1.9 m | **1.1 m** | 10 of 10 |
+| 10–15 s | 17 | 7.2 m | 4.7 m | **1.6 m** | 10 of 10 |
+| 30 s | 10 | 36.2 m | 5.1 m | **3.1 m** | 7 of 10 |
+
+Per drive, mean ± standard deviation over the seeds. ATE is the RMS position error inside the outages,
+without aligning the tracks first. NEES compares the filter's error with its own uncertainty: 2 is ideal,
+and larger means overconfident.
+
+| Drive | Outage | Error at GPS return, EKF | Aided EKF | Outage ATE, EKF | Aided EKF | NEES, EKF | Aided EKF |
+|---|---|---|---|---|---|---|---|
+| 0020 | 1–3 s | 1.82 ± 0.28 m | **0.85 ± 0.21 m** | 1.68 ± 0.44 m | **0.85 ± 0.24 m** | 1.1 | 4.0 |
+| 0020 | 10–15 s | 3.44 ± 1.52 m | **1.28 ± 0.15 m** | 2.95 ± 1.32 m | **1.05 ± 0.20 m** | 1.3 | 2.9 |
+| 0020 | 30 s | 6.15 ± 4.15 m | **3.29 ± 2.04 m** | 4.08 ± 2.13 m | **1.94 ± 1.01 m** | 0.8 | 3.8 |
+| 0042 | 1–3 s | 2.12 ± 0.76 m | **1.47 ± 0.41 m** | 2.02 ± 0.74 m | **1.50 ± 0.43 m** | 1.6 | 8.9 |
+| 0042 | 10–15 s | 5.41 ± 1.54 m | **1.83 ± 0.86 m** | 3.77 ± 0.89 m | **1.65 ± 0.51 m** | 1.2 | 6.0 |
+| 0042 | 30 s | 4.11 ± 2.12 m | **2.89 ± 1.11 m** | 3.96 ± 2.30 m | **1.97 ± 1.26 m** | 0.4 | 1.5 |
+
+What this does and does not show:
+
+- **The gain carries over to new drives.** In 10–15 s outages the aided EKF cuts the error at GPS return by
+  about two thirds, and the worst error inside any of those outages falls from 10.3 m to 3.2 m.
+- **30 s outages are less certain.** The average improves by 40%, but each drive only has room for one
+  such outage per seed, and the aided EKF was worse in 3 of the 10 runs.
+- **The aided EKF is overconfident**, most clearly on drive 0042, where its NEES reaches 6–9. Its position
+  is better than the plain EKF's, but its reported uncertainty is too small. A system that relies on that
+  uncertainty would need to enlarge it first.
+- **The two extra sensors are simulated** from the true velocity, and the drives are only about 2 minutes
+  long. The seeds change the noise and the outage positions, not the road.
+
+```bash
+python -m navfusion.evaluation.run_eval      # prints these tables, writes results/
+```
+
+[`results/metrics.csv`](results/metrics.csv) has every run, including RPE, yaw and maximum errors, and
+[`results/settings.json`](results/settings.json) every parameter behind them.
 
 ## Architecture
 
@@ -315,13 +358,13 @@ NEES of about 22 against an ideal of 2.
 ## Tests
 
 ```bash
-pytest          # 105 tests on synthetic data, so no KITTI download is needed
+pytest          # 114 tests on synthetic data, so no KITTI download is needed
 ruff check .
 ```
 
 They cover the coordinate transforms (against `pymap3d`), the Jacobians (against finite differences),
 covariance health, yaw wrap-around, bias and wheel-scale convergence on a synthetic circle, filter
-consistency over several seeds, and the sensor and outage simulators. The 6 tests of the LSTM are
+consistency over several seeds, the metrics, and the sensor and outage simulators. The 6 tests of the LSTM are
 skipped when PyTorch is not installed.
 
 ## Data
