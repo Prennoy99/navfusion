@@ -1,13 +1,20 @@
-"""8-state GPS/IMU Extended Kalman Filter with a non-holonomic constraint, in plain NumPy.
+"""GPS/IMU/wheel-speed Extended Kalman Filter with a non-holonomic constraint, in plain NumPy.
 
 State (ENU frame, origin fixed per drive; yaw 0 = east, counter-clockwise positive):
 
-    x = [px, py, vx, vy, yaw, b_ax, b_ay, b_gz]
+    x = [px, py, vx, vy, yaw, b_ax, b_ay, b_gz, s_w]
 
 Inputs are the level-frame IMU channels u = [af, al, wu] (forward / left acceleration, yaw rate).
 The IMU biases are part of the state: a MEMS IMU's bias is the dominant error source (see
 ``dead_reckoning.py``), and while GPS is available it is observable, because the GPS track tells the
 filter how far the integrated IMU has wandered off. Biases are modelled as slow random walks.
+s_w is the scale error of the wheel-speed sensor, also a slow random walk.
+
+The filter runs in two configurations, so that each sensor's worth can be measured:
+
+* **basic** (the default ``EkfConfig()``): IMU + GPS position + NHC. Nothing measures s_w, so it
+  stays at 0, uncorrelated with everything else, and the filter is exactly the 8-state one.
+* **aided** (``AIDED``): additionally GPS velocity with every fix and wheel speed at every step.
 
 **Prediction** is the same mid-step-heading integration as dead reckoning, but with the estimated
 biases removed from the inputs:
@@ -15,7 +22,7 @@ biases removed from the inputs:
     w     = wu - b_gz
     a_b   = [af - b_ax, al - b_ay]
     a     = R(yaw + w dt / 2) a_b                  (body -> ENU)
-    p'    = p + v dt + a dt^2 / 2,   v' = v + a dt,   yaw' = yaw + w dt,   b' = b
+    p'    = p + v dt + a dt^2 / 2,   v' = v + a dt,   yaw' = yaw + w dt,   b' = b,   s' = s
 
 The covariance is propagated as P' = F P F^T + Q, with F = df/dx evaluated at the prior. The only
 nonlinearity is the rotation R(.), whose derivative w.r.t. its angle is d/dpsi R(psi) a_b =
@@ -29,8 +36,15 @@ sg^2) G^T) and adds the bias random walks.
 * Body-frame velocity: h(x) = R(yaw)^T [vx, vy] = [v_fwd, v_lat]. Its Jacobian is
       d v_fwd / d(vx, vy, yaw) = [ cos, sin,  v_lat]
       d v_lat / d(vx, vy, yaw) = [-sin, cos, -v_fwd]
-  Any subset of the two components can be used. This is the update that a learned velocity
-  measurement enters through during GPS outages.
+  Any subset of the two components can be used.
+* GPS velocity: z = [vx, vy] + noise, H selects the velocity states. Besides the speed, this pins
+  down the *heading*: together with the NHC, the direction of the velocity vector is the direction
+  the car points in. A heading error e at the moment GPS is lost turns into a sideways position
+  error of about distance * e, which no speed sensor can correct later.
+* Wheel speed: h(x) = (1 + s_w) v_fwd. Its Jacobian is (1 + s_w) times the v_fwd row below, plus
+  d h / d s_w = v_fwd. While GPS is available, it reveals the true speed and with it s_w; during an
+  outage the calibrated wheel speed keeps the along-track error small. Without the s_w state, a 1%
+  tyre-radius error would be mistaken for a velocity or bias error.
 * Non-holonomic constraint (NHC): a car's wheels do not slide sideways, so v_lat ~ 0. It is the
   body-velocity update with only the lateral component, z = 0 and R = (0.2 m/s)^2, applied at every
   IMU step. It couples heading to the velocity direction and makes b_ay observable, and during a
@@ -54,11 +68,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from navfusion.data.coordinate_transforms import wrap_angle
-from navfusion.data.simulators import GpsMeasurements
+from navfusion.data.simulators import GpsMeasurements, WheelMeasurements
 
-STATE = ("px", "py", "vx", "vy", "yaw", "b_ax", "b_ay", "b_gz")
+STATE = ("px", "py", "vx", "vy", "yaw", "b_ax", "b_ay", "b_gz", "s_w")
 N_STATE = len(STATE)
 YAW = 4
+WHEEL_SCALE = 8
 
 
 @dataclass(frozen=True)
@@ -87,6 +102,12 @@ class EkfConfig:
     # Measurement noise
     gps_sigma_m: float = 2.5  # matches the simulated GPS
     nhc_sigma: float = 0.2  # [m/s] allowed lateral velocity (tyre slip, IMU lever arm)
+    # Wheel speed: well above the sensor's white noise (0.05 m/s), because slip is not white: it
+    # lasts as long as the car accelerates. Tuned on the validation drive, where 0.1-0.3 m/s gives
+    # the same position error, but at 0.1 the filter was mildly overconfident in 10-15 s outages
+    # (NEES 2.5 against 2.2 here).
+    wheel_sigma: float = 0.2  # [m/s]
+    wheel_scale_rw: float = 3e-5  # [1 / sqrt(s)] tyre temperature and pressure change slowly
 
     # Initialisation
     init_window_s: float = 2.0  # GPS baseline used for the initial heading and velocity
@@ -94,7 +115,14 @@ class EkfConfig:
     init_accel_bias_std: float = 0.1  # [m/s^2], the MEMS bias range
     init_gyro_bias_std: float = float(np.deg2rad(0.5))  # [rad/s]
 
+    init_wheel_scale_std: float = 0.02  # tyre radius known to about 2%
+
     use_nhc: bool = True
+    use_gps_velocity: bool = False
+    use_wheel_speed: bool = False
+
+
+AIDED = EkfConfig(use_gps_velocity=True, use_wheel_speed=True)
 
 
 def _rot(psi: float) -> np.ndarray:
@@ -105,7 +133,7 @@ def _rot(psi: float) -> np.ndarray:
 def motion_model(
     x: np.ndarray, u: np.ndarray, dt: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Discrete motion model f(x, u) and its Jacobians F = df/dx (8x8) and G = df/du (8x3)."""
+    """Discrete motion model f(x, u) and its Jacobians F = df/dx (9x9) and G = df/du (9x3)."""
     w = u[2] - x[7]
     a_b = np.array([u[0] - x[5], u[1] - x[6]])
     R = _rot(x[YAW] + 0.5 * w * dt)
@@ -138,7 +166,7 @@ def motion_model(
 
 
 def body_velocity_model(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """h(x) = [v_fwd, v_lat] = R(yaw)^T [vx, vy] and its Jacobian H (2x8)."""
+    """h(x) = [v_fwd, v_lat] = R(yaw)^T [vx, vy] and its Jacobian H (2x9)."""
     c, s = np.cos(x[YAW]), np.sin(x[YAW])
     v_fwd = c * x[2] + s * x[3]
     v_lat = -s * x[2] + c * x[3]
@@ -148,16 +176,25 @@ def body_velocity_model(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.array([v_fwd, v_lat]), H
 
 
+def wheel_speed_model(x: np.ndarray) -> tuple[float, np.ndarray]:
+    """h(x) = (1 + s_w) v_fwd and its Jacobian H (1x9)."""
+    (v_fwd, _), H_body = body_velocity_model(x)
+    gain = 1.0 + x[WHEEL_SCALE]
+    H = gain * H_body[:1]
+    H[0, WHEEL_SCALE] = v_fwd
+    return gain * v_fwd, H
+
+
 class Ekf:
     """Stateful filter: call ``predict`` once per IMU step and the ``update_*`` methods as
-    measurements arrive. ``x`` is (8,), ``P`` is (8, 8)."""
+    measurements arrive. ``x`` is (9,), ``P`` is (9, 9)."""
 
     def __init__(self, x0: np.ndarray, P0: np.ndarray, config: EkfConfig | None = None):
         self.config = config or EkfConfig()
         self.x = np.array(x0, dtype=float)
         self.P = np.array(P0, dtype=float)
         if self.x.shape != (N_STATE,) or self.P.shape != (N_STATE, N_STATE):
-            raise ValueError(f"expected x (8,) and P (8, 8), got {self.x.shape}, {self.P.shape}")
+            raise ValueError(f"expected x (9,) and P (9, 9), got {self.x.shape}, {self.P.shape}")
         self.x[YAW] = wrap_angle(self.x[YAW])
 
     # ----------------------------------------------------------------------------------------
@@ -174,6 +211,7 @@ class Ekf:
         Q[5, 5] += cfg.accel_bias_rw**2 * dt
         Q[6, 6] += cfg.accel_bias_rw**2 * dt
         Q[7, 7] += cfg.gyro_bias_rw**2 * dt
+        Q[8, 8] += cfg.wheel_scale_rw**2 * dt
         self.P = F @ self.P @ F.T + Q
         self.P = 0.5 * (self.P + self.P.T)
 
@@ -203,6 +241,17 @@ class Ekf:
         H = np.zeros((2, N_STATE))
         H[0, 0] = H[1, 1] = 1.0
         return self._update(np.asarray(z, float) - self.x[0:2], H, sigma**2 * np.eye(2))
+
+    def update_gps_velocity(self, z: np.ndarray, sigma_mps: float) -> float:
+        """2D ENU velocity z = [v_east, v_north] from the GPS receiver."""
+        H = np.zeros((2, N_STATE))
+        H[0, 2] = H[1, 3] = 1.0
+        return self._update(np.asarray(z, float) - self.x[2:4], H, sigma_mps**2 * np.eye(2))
+
+    def update_wheel_speed(self, z: float) -> float:
+        """Forward speed from the wheels, z = (1 + s_w) v_fwd + noise."""
+        h, H = wheel_speed_model(self.x)
+        return self._update(np.array([z - h]), H, np.array([[self.config.wheel_sigma**2]]))
 
     def body_velocity(self) -> np.ndarray:
         """Predicted measurement h(x) = [v_fwd, v_lat]: ENU velocity rotated into the body frame."""
@@ -278,6 +327,7 @@ def initialise_from_gps(
             yaw_std**2,
             cfg.init_accel_bias_std**2, cfg.init_accel_bias_std**2,
             cfg.init_gyro_bias_std**2,
+            cfg.init_wheel_scale_std**2,
         ])  # fmt: skip
         return j, x0, P0
     raise ValueError("no GPS baseline long enough to initialise the heading")
@@ -288,14 +338,16 @@ class EkfResult:
     """Filter output on the IMU timeline. Rows before ``k0`` (initialisation) are NaN."""
 
     t: np.ndarray  # (N,)
-    x: np.ndarray  # (N, 8) posterior state after all updates at that sample
-    P: np.ndarray  # (N, 8, 8) posterior covariance
+    x: np.ndarray  # (N, 9) posterior state after all updates at that sample
+    P: np.ndarray  # (N, 9, 9) posterior covariance
     k0: int  # first sample with an estimate
-    gps_nis: np.ndarray  # (M,) NIS of each GPS update, NaN where the fix was not used
+    gps_nis: np.ndarray  # (M,) NIS of each GPS position update, NaN where the fix was not used
+    gps_vel_nis: np.ndarray  # (M,) the same for GPS velocity
+    wheel_nis: np.ndarray  # (N,) NIS of each wheel-speed update, NaN where there was none
 
     @property
     def std(self) -> np.ndarray:
-        """(N, 8) 1-sigma uncertainty of each state."""
+        """(N, 9) 1-sigma uncertainty of each state."""
         return np.sqrt(np.diagonal(self.P, axis1=1, axis2=2))
 
 
@@ -305,18 +357,26 @@ def run_ekf(
     gps: GpsMeasurements,
     config: EkfConfig | None = None,
     gps_usable: np.ndarray | None = None,
+    wheel: WheelMeasurements | None = None,
 ) -> EkfResult:
     """Run the EKF over a whole drive.
 
     t, imu_planar: (N,), (N, 3) IMU timeline and corrupted [af, al, wu].
     gps: noisy fixes; ``gps_usable`` (bool per fix) marks the fixes the filter may use (False
-    during a simulated GPS outage). The IMU and NHC are never interrupted.
+    during a simulated GPS outage); position and velocity are lost together.
+    wheel: wheel speed on the IMU timeline, needed when ``config.use_wheel_speed``.
+    The IMU, NHC and wheel speed are never interrupted.
 
     At each sample k the filter predicts from k-1 to k with u[k-1] (the input is held over the
-    step, as in dead reckoning), then applies a GPS update if a usable fix arrives at k, then the
-    NHC.
+    step, as in dead reckoning), then applies the GPS updates if a usable fix arrives at k, then the
+    NHC and the wheel speed. The measurements have independent noise, so applying them one after
+    the other is equivalent to one joint update (up to the linearisation point).
     """
     cfg = config or EkfConfig()
+    if cfg.use_gps_velocity and gps.vel is None:
+        raise ValueError("config.use_gps_velocity is set but the GPS has no velocity")
+    if cfg.use_wheel_speed and wheel is None:
+        raise ValueError("config.use_wheel_speed is set but no wheel speed was given")
     n = len(t)
     usable = np.ones(len(gps), bool) if gps_usable is None else np.asarray(gps_usable, bool)
     j0, x0, P0 = initialise_from_gps(gps, cfg, usable)
@@ -326,7 +386,8 @@ def run_ekf(
 
     xs = np.full((n, N_STATE), np.nan)
     Ps = np.full((n, N_STATE, N_STATE), np.nan)
-    nis = np.full(len(gps), np.nan)
+    nis, vel_nis = np.full(len(gps), np.nan), np.full(len(gps), np.nan)
+    wheel_nis = np.full(n, np.nan)
     ekf = Ekf(x0, P0, cfg)
     for k in range(k0, n):
         if k > k0:
@@ -334,8 +395,15 @@ def run_ekf(
             j = fix_at[k]
             if j >= 0 and usable[j]:
                 nis[j] = ekf.update_gps(gps.pos[j], gps.sigma_m)
+                if cfg.use_gps_velocity:
+                    vel_nis[j] = ekf.update_gps_velocity(gps.vel[j], gps.vel_sigma_mps)
         if cfg.use_nhc:
             ekf.update_nhc()
+        if cfg.use_wheel_speed:
+            wheel_nis[k] = ekf.update_wheel_speed(wheel.speed[k])
         xs[k] = ekf.x
         Ps[k] = ekf.P
-    return EkfResult(t=np.asarray(t, float).copy(), x=xs, P=Ps, k0=k0, gps_nis=nis)
+    return EkfResult(
+        t=np.asarray(t, float).copy(), x=xs, P=Ps, k0=k0,
+        gps_nis=nis, gps_vel_nis=vel_nis, wheel_nis=wheel_nis,
+    )  # fmt: skip

@@ -3,9 +3,10 @@
     python -m navfusion.data.inspect_drive                  # report all drives, plot the val drive
     python -m navfusion.data.inspect_drive 2011_10_03_drive_0042 --seed 3
 
-For every drive: sample count, duration, rate, timestamp gaps and the gravity-leak checks. For the
-selected drive it also simulates the 1 Hz GPS and MEMS IMU, prints array shapes and the empirical
-noise levels, and saves the ground-truth track with the noisy GPS fixes in ENU.
+For every drive: sample count, duration, rate, timestamp gaps, the gravity-leak checks and the
+largest ground-truth jump. For the selected drive it also simulates the 1 Hz GPS, MEMS IMU and
+wheel speed, prints array shapes and the empirical noise levels, and saves the ground-truth
+track with the noisy GPS fixes in ENU.
 """
 
 from __future__ import annotations
@@ -19,7 +20,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from navfusion.data.integrity import check_gravity_leak, find_timestamp_gaps  # noqa: E402
+from navfusion.data.integrity import (  # noqa: E402
+    check_gravity_leak,
+    check_truth_jumps,
+    find_timestamp_gaps,
+)
 from navfusion.data.kitti_loader import (  # noqa: E402
     ALL_DRIVES,
     TEST_DRIVES,
@@ -46,18 +51,21 @@ def report_all(drives: tuple[str, ...]) -> None:
     print("Integrity checks (accelerations in m/s^2; af/al must be ~0, ax/ay contain gravity)")
     print(
         f"{'drive':<23}{'split':<6}{'N':>6}{'dur[s]':>8}{'Hz':>6}{'gaps':>5}"
-        f"{'still':>6}  {'standstill af al':>16}  {'kinem. af al':>15}  {'kinem. ax ay':>15}  ok"
+        f"{'still':>6}  {'standstill af al':>16}  {'kinem. af al':>15}  {'kinem. ax ay':>15}  "
+        f"{'truth jump':>14}  ok"
     )
     for drive in drives:
         seq = load_drive(drive)
         gaps = find_timestamp_gaps(seq.t)
         g = check_gravity_leak(seq)
+        j = check_truth_jumps(seq)
         rate = (len(seq) - 1) / seq.t[-1]  # mean rate: KITTI steps alternate 0.10 / 0.11 s
         print(
             f"{drive:<23}{_split_of(drive):<6}{len(seq):>6}{seq.t[-1]:>8.1f}{rate:>6.2f}"
             f"{len(gaps):>5}{g.n_standstill:>6}  {_fmt(g.standstill_mean):>16}  "
             f"{_fmt(g.kinematic_bias):>15}  {_fmt(g.kinematic_bias_body):>15}  "
-            f"{'yes' if g.ok else 'NO'}"
+            f"{j.max_jump_m:>5.1f} m @{j.t_max:>4.0f} s  "
+            f"{'yes' if g.ok and j.ok else 'NO: ' + ('gravity' if not g.ok else 'truth jump')}"
         )
 
 
@@ -76,6 +84,11 @@ def report_drive(drive: str, seed: int, out: Path) -> None:
     gps_err = sim.gps.pos - gt.pos[sim.gps.idx]
     print(f"  gps error std   east {gps_err[:, 0].std():.2f} m, north {gps_err[:, 1].std():.2f} m "
           f"(configured {sim.gps.sigma_m} m)")
+    vel_err = sim.gps.vel - gt.vel[sim.gps.idx]
+    print(f"  gps vel std     east {vel_err[:, 0].std():.3f} m/s, "
+          f"north {vel_err[:, 1].std():.3f} m/s (configured {sim.gps.vel_sigma_mps} m/s)")
+    print(f"  wheel speed     {sim.wheel.speed.shape}   "
+          f"injected scale error {100 * sim.wheel.scale_error:+.2f}%")
     b = sim.imu.planar_bias
     print(f"  injected bias   b_ax {b[0]:+.3f} m/s^2, b_ay {b[1]:+.3f} m/s^2, "
           f"b_gz {np.rad2deg(b[2]):+.3f} deg/s")

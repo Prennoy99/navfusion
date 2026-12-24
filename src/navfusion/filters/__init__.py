@@ -1,1 +1,1 @@
-"""Pure-NumPy estimators: IMU dead reckoning and the 8-state GPS/IMU EKF with NHC."""
+"""Pure-NumPy estimators: IMU dead reckoning and a GPS/IMU/wheel-speed EKF with NHC."""

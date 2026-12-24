@@ -12,6 +12,10 @@
        The second check works on drives where the car never stops.
    Body-frame ``ax``/``ay`` are run through the same checks as a positive control: they *do*
    contain gravity, and the checks should flag them.
+3. **Ground-truth jumps.** The OXTS position and velocity are both used as truth, so they have to
+   agree: over a short window, the change in position must equal the integrated velocity. When the
+   unit loses RTK and regains it, its position can jump by metres while its velocity stays smooth.
+   A filter that tracks the car correctly is then charged with an error it did not make.
 """
 
 from __future__ import annotations
@@ -20,11 +24,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from navfusion.data.kitti_loader import OxtsSequence
+from navfusion.data.kitti_loader import OxtsSequence, ground_truth
 
 # Any leak smaller than the smallest accelerometer bias we inject in the MEMS simulator
 # (0.05 m/s^2) is irrelevant next to the errors the filter has to deal with anyway.
 GRAVITY_LEAK_TOL = 0.05  # m/s^2
+
+# Truth errors below the simulated GPS noise (2.5 m) do not change any conclusion.
+TRUTH_JUMP_TOL = 2.0  # m of position change over ~1 s that the velocity does not explain
 
 
 def find_timestamp_gaps(t: np.ndarray, factor: float = 1.5) -> np.ndarray:
@@ -95,3 +102,36 @@ def check_gravity_leak(seq: OxtsSequence, tol: float = GRAVITY_LEAK_TOL) -> Grav
         kinematic_bias_body=_kinematic_residual(seq, seq["ax"], seq["ay"]),
         tol=tol,
     )
+
+
+@dataclass(frozen=True)
+class TruthJumpReport:
+    max_jump_m: float  # largest unexplained position change within one window
+    t_max: float  # [s] end of the window where it occurs
+    bad: np.ndarray  # (N,) bool: samples inside a window that exceeds ``tol``
+    tol: float = TRUTH_JUMP_TOL
+
+    @property
+    def ok(self) -> bool:
+        return not self.bad.any()
+
+
+def check_truth_jumps(
+    seq: OxtsSequence, window_s: float = 1.0, tol: float = TRUTH_JUMP_TOL
+) -> TruthJumpReport:
+    """Compare the ground-truth position change over ``window_s`` with the integrated velocity.
+
+    A window is used instead of single steps because the correction after an RTK loss is spread
+    over several samples, each of which looks harmless on its own.
+    """
+    gt = ground_truth(seq)
+    dt = np.diff(gt.t)[:, None]
+    step = np.diff(gt.pos, axis=0) - 0.5 * (gt.vel[1:] + gt.vel[:-1]) * dt
+    drift = np.vstack([np.zeros(2), np.cumsum(step, axis=0)])
+    w = min(max(1, round(window_s / np.median(dt))), len(gt.t) - 1)
+    jump = np.linalg.norm(drift[w:] - drift[:-w], axis=1)  # window k covers samples k .. k + w
+    bad = np.zeros(len(gt.t), dtype=bool)
+    for k in np.flatnonzero(jump > tol):
+        bad[k : k + w + 1] = True
+    worst = int(np.argmax(jump))
+    return TruthJumpReport(float(jump[worst]), float(gt.t[worst + w]), bad, tol)

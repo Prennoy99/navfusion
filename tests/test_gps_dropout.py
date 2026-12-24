@@ -56,7 +56,23 @@ def test_pattern_b_block_lengths_and_spacing(duration):
     assert 4 <= len(simulate_outages(gps_track(290.0), "drive", "B", 0)) <= 6
 
 
-@pytest.mark.parametrize("pattern", ["A", "B"])
+@pytest.mark.parametrize("duration", [114.0, 121.0, 290.0, 540.0])
+def test_pattern_c_blocks_are_30_epochs(duration):
+    gps = gps_track(duration)
+    for seed in SEEDS:
+        out = simulate_outages(gps, "drive", "C", seed)
+        lost, good = runs(out.usable)
+        assert len(out) >= 1 and np.all(lost == 30)
+        if len(good):
+            assert good.min() >= CFG.c_min_between
+
+
+def test_short_drives_fit_one_30_s_outage():
+    for duration in (114.0, 121.0):  # the two test drives
+        assert len(simulate_outages(gps_track(duration), "drive", "C", 0)) == 1
+
+
+@pytest.mark.parametrize("pattern", ["A", "B", "C"])
 def test_warmup_and_gps_returns(pattern):
     gps = gps_track(290.0)
     for seed in SEEDS:
@@ -66,7 +82,7 @@ def test_warmup_and_gps_returns(pattern):
         assert np.all(out.intervals[:, 0] >= CFG.warmup_s)
 
 
-@pytest.mark.parametrize("pattern", ["A", "B"])
+@pytest.mark.parametrize("pattern", ["A", "B", "C"])
 def test_reproducible_and_seed_dependent(pattern):
     gps = gps_track(290.0)
     a = simulate_outages(gps, "drive", pattern, 3)
@@ -101,4 +117,4 @@ def test_lost_epochs_spread_over_the_drive():
 
 def test_unknown_pattern():
     with pytest.raises(ValueError):
-        simulate_outages(gps_track(120.0), "drive", "C", 0)
+        simulate_outages(gps_track(120.0), "drive", "Z", 0)

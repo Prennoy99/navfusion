@@ -1,4 +1,4 @@
-"""Act 2 figure: the 8-state EKF with full GPS, against ground truth.
+"""Act 2 figure: the basic EKF with full GPS, against ground truth.
 
     python -m navfusion.visualization.plot_ekf                       # validation drive
     python -m navfusion.visualization.plot_ekf 2011_09_30_drive_0028 --seeds 10

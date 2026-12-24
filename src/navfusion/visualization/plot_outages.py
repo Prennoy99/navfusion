@@ -1,4 +1,4 @@
-"""The EKF through simulated GPS outages, against dead reckoning from the same starting state.
+"""Both EKF configurations and dead reckoning through simulated GPS outages.
 
     python -m navfusion.visualization.plot_outages                    # validation drive, pattern B
     python -m navfusion.visualization.plot_outages --pattern A --seeds 10
@@ -9,9 +9,13 @@ dead reckoning restarts at each outage from the EKF's state just before the GPS 
 (position, velocity, heading; no bias correction), so both start every outage from the same
 state and the gap between them is what bias estimation and the NHC are worth.
 
-Prints, for both outage patterns over all seeds: the error when the GPS returns, the RMS
-error inside outages, and the EKF's position NEES inside outages (ideal 2: is the filter's
-growing uncertainty honest?). The figure shows one drive, pattern and seed.
+The aided EKF also uses the GPS receiver's velocity (lost together with the position) and wheel
+speed (never lost). It runs over the whole drive as its own filter, so its advantage has two parts:
+it enters the outage with a better heading, and it drifts less inside it.
+
+Prints, for every outage pattern over all seeds: the error when the GPS returns, the RMS error
+inside outages, and the position NEES inside outages (ideal 2: is the filter's growing uncertainty
+honest?). The figure shows one drive, pattern and seed.
 """
 
 from __future__ import annotations
@@ -29,48 +33,57 @@ from navfusion.data.gps_dropout import PATTERNS, simulate_outages  # noqa: E402
 from navfusion.data.kitti_loader import VAL_DRIVE, ground_truth, load_drive  # noqa: E402
 from navfusion.data.simulators import simulate_sensors  # noqa: E402
 from navfusion.filters.dead_reckoning import dead_reckon  # noqa: E402
-from navfusion.filters.ekf import run_ekf  # noqa: E402
+from navfusion.filters.ekf import AIDED, run_ekf  # noqa: E402
 from navfusion.visualization import style  # noqa: E402
 
 
 def run_with_outages(seq, gt, seed: int, pattern: str):
-    """EKF over the whole drive plus one dead-reckoning run per outage."""
+    """Both EKFs over the whole drive plus one dead-reckoning run per outage."""
     sim = simulate_sensors(seq, seed)
     outages = simulate_outages(sim.gps, seq.name, pattern, seed)
     res = run_ekf(sim.t, sim.imu.planar, sim.gps, gps_usable=outages.usable)
+    aided = run_ekf(sim.t, sim.imu.planar, sim.gps, AIDED, outages.usable, sim.wheel)
     segments = []
     for ks, ke in outages.sample_ranges(sim.t):
         s = ks - 1  # last sample before the first lost fix: the shared starting state
         dr = dead_reckon(sim.t[s : ke + 1], sim.imu.planar[s : ke + 1], res.x[s, :5])
         segments.append((s, ke, dr))  # samples s..ke inclusive; GPS returns at ke
-    return sim, outages, res, segments
+    return sim, outages, res, aided, segments
+
+
+def outage_errors(res, gt, s: int, ke: int) -> tuple[float, float, float]:
+    """(error at GPS return, RMS error, mean position NEES) over the samples s .. ke-1.
+
+    The error "at return" is taken at ke-1, the last sample before the returning fix is applied:
+    the stored state at ke is already corrected by it.
+    """
+    d = res.x[s:ke, :2] - gt.pos[s:ke]
+    err = np.linalg.norm(d, axis=1)
+    nees = np.einsum("ni,nij,nj->n", d, np.linalg.inv(res.P[s:ke, :2, :2]), d)
+    return err[-1], np.sqrt(np.mean(err**2)), np.mean(nees)
 
 
 def summarise(seq, gt, seeds: int) -> None:
-    print(f"GPS outages on {seq.name}, {seeds} seeds. Errors in m, mean over outages; "
+    print(f"GPS outages on {seq.name}, {seeds} seeds. Errors in m, mean over outages.\n"
           f"'at return' = just before the first fix after the outage is applied.")
-    print(f"  {'pattern':<8}{'outages':>8}{'mean len':>9}   {'at return EKF/DR':>17}   "
-          f"{'RMS in outage EKF/DR':>21}   {'NEES (2)':>8}")
+    print(f"  {'':<27}{'at return':^24}   {'RMS in outage':^24}   {'NEES (ideal 2)':^14}")
+    print(f"  {'pattern':<8}{'outages':>8}{'mean len':>9}  "
+          + f"{'DR':>8}{'EKF':>8}{'aided':>8}   " * 2 + f"{'EKF':>7}{'aided':>7}")
     for pattern in PATTERNS:
-        end_ekf, end_dr, rms_ekf, rms_dr, nees, lengths = [], [], [], [], [], []
+        rows, lengths = [], []
         for seed in range(seeds):
-            sim, outages, res, segments = run_with_outages(seq, gt, seed, pattern)
+            _, outages, res, aided, segments = run_with_outages(seq, gt, seed, pattern)
             lengths += list(np.diff(outages.intervals, axis=1).ravel())
             for s, ke, dr in segments:
-                d_ekf = res.x[s:ke, :2] - gt.pos[s:ke]
-                e_ekf = np.linalg.norm(d_ekf, axis=1)
                 e_dr = np.linalg.norm(dr[:-1, :2] - gt.pos[s:ke], axis=1)
-                # Both are measured at ke-1, the last sample before the returning fix is applied
-                # (the stored EKF state at ke is already corrected by it).
-                end_ekf.append(e_ekf[-1])
-                end_dr.append(e_dr[-1])
-                rms_ekf.append(np.sqrt(np.mean(e_ekf**2)))
-                rms_dr.append(np.sqrt(np.mean(e_dr**2)))
-                P = res.P[s:ke, :2, :2]
-                nees.append(np.mean(np.einsum("ni,nij,nj->n", d_ekf, np.linalg.inv(P), d_ekf)))
-        print(f"  {pattern:<8}{len(end_ekf):>8}{np.mean(lengths):>8.1f}s   "
-              f"{np.mean(end_ekf):>8.2f} / {np.mean(end_dr):<6.2f}   "
-              f"{np.mean(rms_ekf):>11.2f} / {np.mean(rms_dr):<6.2f}   {np.mean(nees):>8.2f}")
+                end, rms, nees = outage_errors(res, gt, s, ke)
+                end_a, rms_a, nees_a = outage_errors(aided, gt, s, ke)
+                rows.append([e_dr[-1], end, end_a,
+                             np.sqrt(np.mean(e_dr**2)), rms, rms_a, nees, nees_a])
+        m = np.mean(rows, axis=0)
+        print(f"  {pattern:<8}{len(rows):>8}{np.mean(lengths):>8.1f}s  "
+              f"{m[0]:>8.2f}{m[1]:>8.2f}{m[2]:>8.2f}   {m[3]:>8.2f}{m[4]:>8.2f}{m[5]:>8.2f}   "
+              f"{m[6]:>7.2f}{m[7]:>7.2f}")
 
 
 def main() -> None:
@@ -91,7 +104,7 @@ def main() -> None:
 
 
 def plot(seq, gt, seed: int, pattern: str, out: Path) -> None:
-    sim, outages, res, segments = run_with_outages(seq, gt, seed, pattern)
+    sim, outages, res, aided, segments = run_with_outages(seq, gt, seed, pattern)
     valid = slice(res.k0, None)
 
     fig = plt.figure(figsize=(13, 9))
@@ -106,15 +119,17 @@ def plot(seq, gt, seed: int, pattern: str, out: Path) -> None:
     for ax in (ax_traj, ax_zoom):
         ax.plot(*gt.pos.T, color=style.TRUTH, lw=1.3, label="Ground truth", zorder=2)
         ax.plot(*res.x[valid, :2].T, color=style.EKF, lw=1.4, label="EKF", zorder=3)
+        ax.plot(*aided.x[valid, :2].T, color=style.AIDED_EKF, lw=1.4,
+                label="Aided EKF", zorder=4)
         for i, (s, _ke, dr) in enumerate(segments):
-            ax.plot(*dr[:-1, :2].T, color=style.DEAD_RECKONING, lw=1.6, zorder=4,
+            ax.plot(*dr[:-1, :2].T, color=style.DEAD_RECKONING, lw=1.6, zorder=3,
                     label="Dead reckoning" if i == 0 else None)
             ax.plot(*res.x[s, :2], "o", color=style.INK, ms=4, zorder=5,
                     label="GPS lost" if i == 0 else None)
     ax_traj.set_aspect("equal", adjustable="datalim")
 
     s, ke, dr = segments[worst]
-    pts = np.vstack([gt.pos[s:ke], res.x[s:ke, :2], dr[:-1, :2]])
+    pts = np.vstack([gt.pos[s:ke], res.x[s:ke, :2], aided.x[s:ke, :2], dr[:-1, :2]])
     centre = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
     half = 0.5 * np.ptp(pts, axis=0).max() * 1.15 + 5.0  # square window around the outage
     ax_zoom.set_aspect("equal", adjustable="box")
@@ -126,27 +141,30 @@ def plot(seq, gt, seed: int, pattern: str, out: Path) -> None:
                      f"{seq.name}: pattern {pattern}, seed {seed}")
     style.style_axes(ax_zoom, "East [m]", "North [m]",
                      f"Zoom: outage at t = {sim.t[s + 1]:.0f}-{sim.t[ke]:.0f} s")
-    ax_zoom.legend(loc="lower left", frameon=False, fontsize=9)
+    ax_zoom.legend(loc="best", frameon=False, fontsize=9)
 
     # Error over time
     t = gt.t[valid]
     err = np.linalg.norm(res.x[valid, :2] - gt.pos[valid], axis=1)
-    sigma_r = np.sqrt(res.P[valid, 0, 0] + res.P[valid, 1, 1])
+    err_aided = np.linalg.norm(aided.x[valid, :2] - gt.pos[valid], axis=1)
+    sigma_r = np.sqrt(aided.P[valid, 0, 0] + aided.P[valid, 1, 1])
     for i, (start, end) in enumerate(outages.intervals):
         ax_err.axvspan(start, end, color=style.OUTAGE_SHADE, lw=0, zorder=0,
                        label="GPS outage" if i == 0 else None)
-    ax_err.fill_between(t, 0, 2 * sigma_r, color=style.EKF, alpha=0.15, lw=0,
-                        label="EKF 2σ (own covariance)")
-    ax_err.plot(t, err, color=style.EKF, lw=1.3, label="EKF error")
+    ax_err.fill_between(t, 0, 2 * sigma_r, color=style.AIDED_EKF, alpha=0.18, lw=0,
+                        label="Aided EKF 2σ (own covariance)")
+    ax_err.plot(t, err, color=style.EKF, lw=1.3, label="EKF")
+    ax_err.plot(t, err_aided, color=style.AIDED_EKF, lw=1.3,
+                label="Aided EKF")
     for i, (s, ke, dr) in enumerate(segments):
         ax_err.plot(gt.t[s:ke], np.linalg.norm(dr[:-1, :2] - gt.pos[s:ke], axis=1),
                     color=style.DEAD_RECKONING, lw=1.6,
-                    label="Dead reckoning error" if i == 0 else None)
+                    label="Dead reckoning" if i == 0 else None)
     ax_err.set_xlim(0, gt.t[-1])
     ax_err.set_ylim(0, None)
     style.style_axes(ax_err, "Time [s]", "Horizontal position error [m]",
                      "Position error, outages shaded")
-    ax_err.legend(loc="upper left", frameon=False, fontsize=9, ncol=4)
+    ax_err.legend(loc="upper left", frameon=False, fontsize=9, ncol=5)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=150, facecolor="white", bbox_inches="tight")

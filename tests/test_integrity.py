@@ -1,9 +1,10 @@
-"""Timestamp gap detection / splitting and the gravity-leak checks."""
+"""Timestamp gap detection / splitting, the gravity-leak checks and ground-truth jumps."""
 
 import numpy as np
 
 from navfusion.data.integrity import (
     check_gravity_leak,
+    check_truth_jumps,
     find_timestamp_gaps,
     split_at_gaps,
     standstill_mask,
@@ -71,3 +72,22 @@ def test_standstill_check_used_when_car_stops():
     assert report.n_standstill > 0
     np.testing.assert_allclose(report.standstill_mean, [0.1, 0.0])
     assert not report.ok
+
+
+def test_consistent_truth_has_no_jumps():
+    report = check_truth_jumps(circle_drive())
+    assert report.ok and report.max_jump_m < 0.05
+
+
+def test_position_jump_spread_over_samples_is_found():
+    """5 m of position correction spread over 0.5 s: 1 m per step, but 5 m within the window."""
+    seq = circle_drive()
+    metres_per_deg = 111_200.0
+    seq.data[:, 0] += 5.0 / metres_per_deg * np.clip((seq.t - 30.0) / 0.5, 0.0, 1.0)  # latitude
+    report = check_truth_jumps(seq)
+    assert not report.ok
+    np.testing.assert_allclose(report.max_jump_m, 5.0, atol=0.1)
+    assert 30.0 < report.t_max < 31.6
+    # Only samples around the jump are flagged, not the rest of the (shifted) drive.
+    assert report.bad[(seq.t > 30.1) & (seq.t < 30.4)].all()
+    assert not report.bad[(seq.t < 28.5) | (seq.t > 32.0)].any()

@@ -13,7 +13,7 @@ TRUTH = "#0b0b0b"
 GPS = "#8a8985"
 EKF = "#2a78d6"
 DEAD_RECKONING = "#eb6834"
-EKF_LSTM = "#1baf7a"
+AIDED_EKF = "#1baf7a"
 
 INK = "#0b0b0b"
 INK_MUTED = "#52514e"

@@ -1,4 +1,4 @@
-"""Seeded sensor simulators: a consumer 1 Hz GPS and a MEMS-grade IMU.
+"""Seeded sensor simulators: a consumer 1 Hz GPS, a MEMS-grade IMU and wheel speed.
 
 KITTI's OXTS unit is an RTK-GPS/INS with centimetre-level position and a tactical-grade IMU.
 Feeding it to the filters would make every method look excellent: the EKF would be corrected
@@ -6,9 +6,16 @@ toward the ground truth itself, and dead reckoning on such an IMU barely drifts.
 signals are kept as ground truth, and the filters receive degraded copies that resemble
 the sensors in a production vehicle:
 
-* **GPS:** horizontal position + white Gaussian noise (sigma = 2.5 m per axis), at 1 Hz.
+* **GPS:** horizontal position + white Gaussian noise (sigma = 2.5 m per axis), at 1 Hz, and
+  horizontal velocity (sigma = 0.1 m/s per axis) with every fix.
 * **IMU:** every channel gets a constant, randomly drawn bias plus white noise, with magnitudes
   typical of an automotive MEMS IMU (accelerometer bias 0.05-0.1 m/s^2, gyro bias 0.1-0.5 deg/s).
+* **Wheel speed:** forward speed with an unknown scale error of 0.5-2%, slip under acceleration,
+  noise and quantisation, at the IMU rate.
+
+KITTI contains neither wheel ticks nor the receiver's own velocity output, so the last two are
+derived from the ground-truth velocity. They show what the filter does with such sensors, not how
+a particular receiver or wheel encoder behaves.
 
 **Reproducibility.** Every random draw comes from ``make_rng(seed, *keys)``. Each sensor uses its
 own named stream, e.g. ``make_rng(seed, "gps", drive)``, so for a given seed all methods see
@@ -44,6 +51,7 @@ def make_rng(seed: int, *keys: str) -> np.random.Generator:
 class GpsConfig:
     rate_hz: float = 1.0
     sigma_m: float = 2.5  # per horizontal axis; the EKF's measurement noise R uses the same value
+    vel_sigma_mps: float = 0.1  # per horizontal axis; automotive receivers quote ~0.05 m/s
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,8 @@ class GpsMeasurements:
     t: np.ndarray  # (M,) [s]
     pos: np.ndarray  # (M, 2) noisy east, north [m]
     sigma_m: float
+    vel: np.ndarray | None = None  # (M, 2) noisy east, north velocity [m/s]
+    vel_sigma_mps: float = 0.1
 
     def __len__(self) -> int:
         return len(self.idx)
@@ -66,7 +76,12 @@ class GpsMeasurements:
 
 
 def simulate_gps(
-    t: np.ndarray, pos_true: np.ndarray, config: GpsConfig, rng: np.random.Generator
+    t: np.ndarray,
+    pos_true: np.ndarray,
+    config: GpsConfig,
+    rng: np.random.Generator,
+    vel_true: np.ndarray | None = None,
+    vel_rng: np.random.Generator | None = None,
 ) -> GpsMeasurements:
     """Downsample the true ENU track to ``config.rate_hz`` and add Gaussian noise.
 
@@ -77,13 +92,32 @@ def simulate_gps(
     The noise is white (independent per fix). Real GNSS errors are time-correlated (multipath,
     atmosphere), so this is the optimistic textbook case and matches the EKF's white-noise
     assumption.
+
+    **Velocity.** A receiver measures its velocity from the Doppler shift of the satellite carrier
+    signals, not by differencing positions. That is why it is so much better than the position
+    suggests: two 2.5 m fixes 1 s apart give a velocity good to 3.5 m/s, Doppler gives ~0.1 m/s.
+    At 10 m/s the direction of that vector is a heading good to 0.1 / 10 rad = 0.6 deg. It is
+    simulated when ``vel_true`` and ``vel_rng`` are given, from a separate random stream so that
+    adding it leaves the position noise unchanged.
     """
+    if (vel_true is None) != (vel_rng is None):
+        raise ValueError("vel_true and vel_rng must be given together")
     period = 1.0 / config.rate_hz
     epochs = t[0] + np.arange(0.0, t[-1] - t[0] + 1e-9, period)
     idx = np.unique(np.searchsorted(t, epochs - 1e-9, side="left"))
     idx = idx[idx < len(t)]
     noise = rng.normal(0.0, config.sigma_m, size=(len(idx), 2))
-    return GpsMeasurements(idx=idx, t=t[idx], pos=pos_true[idx, :2] + noise, sigma_m=config.sigma_m)
+    vel = None
+    if vel_true is not None:
+        vel = vel_true[idx, :2] + vel_rng.normal(0.0, config.vel_sigma_mps, size=(len(idx), 2))
+    return GpsMeasurements(
+        idx=idx,
+        t=t[idx],
+        pos=pos_true[idx, :2] + noise,
+        sigma_m=config.sigma_m,
+        vel=vel,
+        vel_sigma_mps=config.vel_sigma_mps,
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -155,6 +189,45 @@ def corrupt_imu(
 
 
 # --------------------------------------------------------------------------------------------
+# Wheel speed
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WheelConfig:
+    """Wheel-speed error model.
+
+    A wheel encoder counts rotations, and the car converts them to speed with a nominal tyre
+    radius. Wear, pressure and temperature change the real radius by a percent or so, which makes
+    the speed wrong by a constant *factor*. At 1% and 15 m/s that is 0.15 m/s, or 4.5 m over a
+    30 s outage, so the filter has to estimate it.
+    """
+
+    scale_range: tuple[float, float] = (0.005, 0.02)  # |scale error|, constant over a drive
+    slip_per_accel: float = 0.002  # driven/braked wheels slip: 0.2% per m/s^2 of acceleration
+    noise_std: float = 0.05  # [m/s]
+    resolution: float = 0.03  # [m/s] quantisation step of the reported speed
+
+
+@dataclass(frozen=True)
+class WheelMeasurements:
+    speed: np.ndarray  # (N,) measured forward speed on the IMU timeline [m/s], signed
+    scale_error: float  # injected scale error (kept to check the EKF's estimate)
+
+
+def simulate_wheel_speed(
+    vf_true: np.ndarray, af_true: np.ndarray, config: WheelConfig, rng: np.random.Generator
+) -> WheelMeasurements:
+    """Forward speed as wheel encoders report it: vf * (1 + scale + slip) + noise, quantised."""
+    scale = float(rng.uniform(*config.scale_range) * rng.choice([-1, 1]))
+    speed = vf_true * (1.0 + scale + config.slip_per_accel * af_true)
+    speed = speed + rng.normal(0.0, config.noise_std, size=len(vf_true))
+    if config.resolution > 0:
+        speed = np.round(speed / config.resolution) * config.resolution
+    return WheelMeasurements(speed=speed, scale_error=scale)
+
+
+# --------------------------------------------------------------------------------------------
 # One-call convenience for a whole drive
 # --------------------------------------------------------------------------------------------
 
@@ -166,9 +239,11 @@ class SimulatedSensors:
     t: np.ndarray  # (N,) IMU timeline [s]
     imu: ImuMeasurements
     gps: GpsMeasurements
+    wheel: WheelMeasurements
     seed: int
     gps_config: GpsConfig = field(default_factory=GpsConfig)
     imu_config: ImuNoiseConfig = field(default_factory=ImuNoiseConfig)
+    wheel_config: WheelConfig = field(default_factory=WheelConfig)
 
 
 def simulate_sensors(
@@ -176,11 +251,22 @@ def simulate_sensors(
     seed: int,
     gps_config: GpsConfig | None = None,
     imu_config: ImuNoiseConfig | None = None,
+    wheel_config: WheelConfig | None = None,
 ) -> SimulatedSensors:
-    """Simulated GPS + MEMS IMU for one drive. Same (drive, seed) -> identical output."""
+    """Simulated GPS, MEMS IMU and wheel speed for one drive. Same (drive, seed) -> identical
+    output, and every sensor has its own random stream."""
     gps_config = gps_config or GpsConfig()
     imu_config = imu_config or ImuNoiseConfig()
+    wheel_config = wheel_config or WheelConfig()
     gt = ground_truth(seq)
-    gps = simulate_gps(gt.t, gt.pos, gps_config, make_rng(seed, "gps", seq.name))
+    gps = simulate_gps(
+        gt.t, gt.pos, gps_config, make_rng(seed, "gps", seq.name),
+        vel_true=gt.vel, vel_rng=make_rng(seed, "gpsvel", seq.name),
+    )  # fmt: skip
     imu = corrupt_imu(seq.imu_body, seq.imu_planar, imu_config, make_rng(seed, "imu", seq.name))
-    return SimulatedSensors(seq.t.copy(), imu, gps, seed, gps_config, imu_config)
+    wheel = simulate_wheel_speed(
+        gt.vf, seq["af"], wheel_config, make_rng(seed, "wheel", seq.name)
+    )
+    return SimulatedSensors(
+        seq.t.copy(), imu, gps, wheel, seed, gps_config, imu_config, wheel_config
+    )
