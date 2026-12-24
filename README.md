@@ -8,13 +8,13 @@
 
 After 10–15 s without GPS, plain IMU integration is **7.2 m** off on average. An Extended Kalman Filter
 written from scratch in NumPy is **4.7 m** off, and **1.6 m** once it also uses GPS velocity and
-wheel speed, as production cars do. Measured on two test drives that were never used for tuning
-([results](#results-on-the-test-drives)).
+wheel speed, as production cars do. Measured on two real drives that were never used for tuning,
+with simulated sensor errors and GPS outages ([results](#results-on-the-test-drives)).
 
-![Two EKF configurations and dead reckoning through simulated GPS outages on a KITTI drive](assets/outages_B_2011_09_30_drive_0018.png)
+![Animation: three position estimates through a 30 s GPS outage on a KITTI highway drive](assets/outage.gif)
 
-*Validation drive. Top: the drive, with a zoom on the outage where dead reckoning ends up worst. Bottom: position error
-over time, with GPS outages shaded and the aided filter's own 2σ uncertainty in light green.*
+*Test drive 0042 through a 30 s outage, noise seed 0, at 4× speed. Left: the view follows the true car.
+Right: the position error.*
 
 ## Why this project
 
@@ -42,7 +42,8 @@ All three acts are built and evaluated on the test drives.
 - [x] Aided EKF: GPS velocity and wheel speed with online scale calibration
 - [x] Experiment with a learned (LSTM) velocity measurement
 - [x] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
-- [ ] Trajectory animation, Streamlit dashboard, CI, Docker
+- [x] Trajectory animation
+- [ ] Streamlit dashboard, CI, Docker
 
 The filters were tuned on one validation drive, and the numbers in the three acts below come from that
 drive unless stated otherwise. The two test drives were evaluated only after all settings were fixed.
@@ -72,6 +73,12 @@ Mean position error at the moment GPS returns, over all outages of both drives (
 | 10–15 s | 17 | 7.2 m | 4.7 m | **1.6 m** | 10 of 10 |
 | 30 s | 10 | 36.2 m | 5.1 m | **3.1 m** | 7 of 10 |
 
+![Every outage on the test drives as a dot, by method and outage length](assets/test_outages.png)
+
+One 30 s outage on each drive, noise seed 0:
+
+![Track and position error through a 30 s outage on both test drives](assets/test_drives.png)
+
 Per drive, mean ± standard deviation over the seeds. ATE is the RMS position error inside the outages,
 without aligning the tracks first. NEES compares the filter's error with its own uncertainty: 2 is ideal,
 and larger means overconfident.
@@ -98,7 +105,8 @@ What this does and does not show:
   long. The seeds change the noise and the outage positions, not the road.
 
 ```bash
-python -m navfusion.evaluation.run_eval      # prints these tables, writes results/
+python -m navfusion.evaluation.run_eval           # prints these tables, writes results/
+python -m navfusion.visualization.plot_results    # figures and animation, needs only results/
 ```
 
 [`results/metrics.csv`](results/metrics.csv) has every run, including RPE, yaw and maximum errors, and
@@ -172,7 +180,8 @@ GPS outages on 2011_09_30_drive_0018, 5 seeds. Errors in m, mean over outages.
   plot saved to assets/outages_B_2011_09_30_drive_0018.png
 ```
 
-Everything random is seeded, so you should get the same numbers and the figure at the top of this page.
+Everything random is seeded, so you should get the same numbers and the figure
+[further down](#when-the-gps-drops-out).
 
 ## Act 1: dead reckoning
 
@@ -214,6 +223,11 @@ never within the first 60 s of a drive:
 - **Pattern A** loses 10% of the epochs in 1–3 s gaps (urban canyon).
 - **Pattern B** loses 10–15 s blocks at least 30 s apart (tunnels).
 - **Pattern C** loses 30 s blocks at least 30 s apart (long tunnels).
+
+![Two EKF configurations and dead reckoning through simulated GPS outages on a KITTI drive](assets/outages_B_2011_09_30_drive_0018.png)
+
+*Validation drive. Top: the drive, with a zoom on the outage where dead reckoning ends up worst. Bottom: position error
+over time, with GPS outages shaded and the aided filter's own 2σ uncertainty in light green.*
 
 During an outage the EKF keeps integrating the IMU with its *estimated* biases removed, and the
 non-holonomic constraint keeps the velocity aligned with the car. To isolate what that is worth,
@@ -358,7 +372,7 @@ NEES of about 22 against an ideal of 2.
 ## Tests
 
 ```bash
-pytest          # 114 tests on synthetic data, so no KITTI download is needed
+pytest          # 116 tests on synthetic data, so no KITTI download is needed
 ruff check .
 ```
 
