@@ -62,6 +62,8 @@ drive unless stated otherwise. The two test drives were evaluated only after all
 - [Act 3: the aided EKF](#act-3-the-aided-ekf)
 - [Does learning help?](#does-learning-help)
 - [Method](#method)
+- [Limits and next steps](#limits-and-next-steps)
+- [Code map](#code-map)
 - [Tests](#tests)
 - [Data](#data)
 - [References](#references)
@@ -383,6 +385,28 @@ the 8-state EKF of Act 2.
 0.05 m/s² for acceleration), because it also has to cover what a 2D model ignores, such as road
 grade and body roll. With the bare sensor noise the filter was badly overconfident, with a position
 NEES of about 22 against an ideal of 2.
+
+## Limits and next steps
+
+- **Real aiding sensors.** The most important next step is to replace the simulated GPS velocity and wheel
+  speed with recorded ones, for example from [comma2k19](https://github.com/commaai/comma2k19), which logs
+  a car's CAN bus next to its GNSS receiver. Real wheels slip, and real receivers degrade before they drop out.
+- **Honest uncertainty.** The aided EKF underestimates its own error on the test drives. The noise settings
+  would have to be revised on training drives and then checked on new, unseen ones. Adapting them to the
+  driving situation, as AI-IMU does for its constraints, is one option.
+- **Standstill.** A zero-velocity update would stop the drift while the car waits, for instance in a tunnel jam.
+- **Height.** The model is 2D. Ramps and parking structures need a 3D state with pitch and roll.
+
+## Code map
+
+| Path | What is in it |
+|---|---|
+| [`src/navfusion/filters/`](src/navfusion/filters) | The EKF and dead reckoning, NumPy only |
+| [`src/navfusion/data/`](src/navfusion/data) | KITTI loader, WGS84 → ENU, simulated sensors and outages, integrity checks |
+| [`src/navfusion/evaluation/`](src/navfusion/evaluation) | Metrics and the test-drive evaluation |
+| [`src/navfusion/models/`](src/navfusion/models) | The LSTM experiment |
+| [`src/navfusion/visualization/`](src/navfusion/visualization) | Every figure and the animation |
+| [`dashboard/`](dashboard), [`tests/`](tests) | Streamlit app, tests on synthetic data |
 
 ## Tests
 
