@@ -110,8 +110,8 @@ What this does and does not show:
   long. The seeds change the noise and the outage positions, not the road.
 
 ```bash
-python -m navfusion.evaluation.run_eval           # prints these tables, writes results/
-python -m navfusion.visualization.plot_results    # figures and animation, needs only results/
+python -m navfusion.evaluation.run_eval         # prints these tables, writes results/
+python -m navfusion.visualization.plot_results  # figures, needs only results/
 ```
 
 [`results/metrics.csv`](results/metrics.csv) has every run, including RPE, yaw and maximum errors, and
@@ -324,9 +324,9 @@ it was trained to expect a larger filter speed error (about 0.35 m/s when GPS is
 uncorrected IMU biases can ruin it.
 
 ```bash
-pip install -e ".[train]"                            # adds PyTorch
-python -m navfusion.models.evaluate_in_filter        # this table, with the networks in models/
-python -m navfusion.models.train                     # retrain (--variant imu for IMU only)
+pip install -e ".[train]"                      # adds PyTorch
+python -m navfusion.models.evaluate_in_filter  # this table, from models/
+python -m navfusion.models.train               # retrain (--variant imu for IMU only)
 ```
 
 ## Method
