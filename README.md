@@ -45,7 +45,7 @@ All three acts are built and evaluated on the test drives.
 - [x] Evaluation (ATE / RPE / yaw error over 2 test drives × 3 outage patterns × 5 seeds)
 - [x] Trajectory animation
 - [x] Tests on every push (GitHub Actions)
-- [ ] Streamlit dashboard, Docker
+- [x] Streamlit dashboard
 
 The filters were tuned on one validation drive, and the numbers in the three acts below come from that
 drive unless stated otherwise. The two test drives were evaluated only after all settings were fixed.
@@ -53,6 +53,7 @@ drive unless stated otherwise. The two test drives were evaluated only after all
 ## Contents
 
 - [Results on the test drives](#results-on-the-test-drives)
+- [Dashboard](#dashboard)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
 - [Act 1: dead reckoning](#act-1-dead-reckoning)
@@ -69,7 +70,7 @@ drive unless stated otherwise. The two test drives were evaluated only after all
 
 Mean position error at the moment GPS returns, over all outages of both drives (5 noise seeds each):
 
-| Outage | Outages | Dead reckoning | EKF | Aided EKF | Runs won by the aided EKF against the EKF |
+| Outage length | Count | Dead reckoning | EKF | Aided EKF | Runs won by the aided EKF against the EKF |
 |---|---|---|---|---|---|
 | 1–3 s gaps | 30 | 1.9 m | 1.9 m | **1.1 m** | 10 of 10 |
 | 10–15 s | 17 | 7.2 m | 4.7 m | **1.6 m** | 10 of 10 |
@@ -113,6 +114,18 @@ python -m navfusion.visualization.plot_results    # figures and animation, needs
 
 [`results/metrics.csv`](results/metrics.csv) has every run, including RPE, yaw and maximum errors, and
 [`results/settings.json`](results/settings.json) every parameter behind them.
+
+## Dashboard
+
+Pick a drive, outage length and noise seed, and compare the methods on the map and over time. It reads the
+committed results, so it runs without KITTI or PyTorch:
+
+```bash
+pip install -e ".[dashboard]"
+streamlit run dashboard/app.py
+```
+
+![Dashboard with the error per method, the map and the error over time](assets/dashboard.png)
 
 ## Architecture
 
@@ -303,8 +316,8 @@ On isolated validation windows the network had looked fine, with a forward-speed
 
 Trusting the network less only moves the result back towards the EKF without it. What helps is new
 information, which is what the wheel-speed sensor in Act 3 provides. This does not show that learned
-velocity cannot work: it is one small network, one training seed and half an hour of driving at 10 Hz, and it was trained to
-expect a larger filter speed error (about 0.35 m/s when GPS is lost) than this drive shows.
+velocity cannot work: it is one small network, one training seed and half an hour of driving at 10 Hz, and
+it was trained to expect a larger filter speed error (about 0.35 m/s when GPS is lost) than this drive shows.
 [OdoNet](https://arxiv.org/abs/2109.03091) reports large gains from a learned speed, and also that
 uncorrected IMU biases can ruin it.
 
@@ -374,15 +387,15 @@ NEES of about 22 against an ideal of 2.
 ## Tests
 
 ```bash
-pytest          # 119 tests on synthetic data, so no KITTI download is needed
+pytest          # 126 tests on synthetic data, so no KITTI download is needed
 ruff check .
 ```
 
 They cover the coordinate transforms (against `pymap3d`), the Jacobians (against finite differences),
 covariance health, yaw wrap-around, bias and wheel-scale convergence on a synthetic circle, filter
-consistency over several seeds, the metrics, and the sensor and outage simulators. The 8 tests of the LSTM are
-skipped when PyTorch is not installed. GitHub runs everything on every push, once with the light
-install above and once with all extras.
+consistency over several seeds, the metrics, and the sensor and outage simulators. The 8 LSTM tests need
+PyTorch and the 7 dashboard tests need Streamlit; each group is skipped if its package is missing. GitHub
+runs everything on every push, once with the light install above and once with all extras.
 
 ## Data
 
